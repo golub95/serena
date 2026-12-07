@@ -45,6 +45,11 @@ Status of the `main` branch. Changes prior to the next official version change w
     if the IDE's plugin server is not reachable.
 
 * Language Servers:
+  - AL: Support repositories containing several AL projects (apps) in subfolders, e.g. an app and its test
+    app. Previously, the AL Language Server only loaded a project whose `app.json` was at the project root,
+    so that definitions, references and diagnostics were unavailable otherwise. The project containing the
+    file a request pertains to is activated as needed; the initially active project can be configured via
+    `ls_specific_settings["al"]["active_project"]`.
   - AL: Fix `find_declaration`, which never found a declaration, since `al/gotodefinition` was sent with
     parameters the AL Language Server does not accept
   - AL: Fix `get_diagnostics_for_file`, which hung until the tool timeout, since the AL Language Server does

@@ -3,6 +3,11 @@
 You can pass the following entries in ``ls_specific_settings["al"]``:
     - al_extension_version: Override the pinned AL VS Code extension version
       downloaded by Serena (default: the bundled Serena version).
+    - active_project: Path of the AL project (the folder containing its app.json), relative to the
+      project root, to activate initially when the repository contains several AL projects (default: the
+      project with the most AL files). Since the AL Language Server only answers requests for the files of
+      the active project, the project of the file a request pertains to is activated as needed, which takes
+      a few seconds.
 """
 # SPDX-License-Identifier: MIT
 
@@ -12,6 +17,8 @@ import platform
 import re
 import stat
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from overrides import override
@@ -22,7 +29,7 @@ from solidlsp.ls import DocumentSymbols, LSPFileBuffer, RawDocumentSymbol, Solid
 from solidlsp.ls_config import LanguageServerConfig, LanguageServerId
 from solidlsp.ls_types import SymbolKind, UnifiedSymbolInformation
 from solidlsp.ls_utils import FileUtils, PathUtils
-from solidlsp.lsp_protocol_handler.lsp_types import Definition, DefinitionParams, Location, LocationLink
+from solidlsp.lsp_protocol_handler.lsp_types import Definition, DefinitionParams, DocumentSymbol, Location, LocationLink, SymbolInformation
 from solidlsp.lsp_protocol_handler.server import ProcessLaunchInfo
 from solidlsp.settings import SolidLSPSettings
 
@@ -144,6 +151,79 @@ class ALLanguageServer(SolidLanguageServer):
 
         # Cache mapping (file_path, line, char) -> original_full_name for hover injection
         self._al_original_names: dict[tuple[str, int, int], str] = {}
+
+        self._al_project_folders = self._find_al_project_folders()
+        """absolute paths of the AL projects (folders containing an app.json) to load"""
+        self._al_active_project_folder = self._select_active_project_folder()
+        """absolute path of the active AL project; the AL LS only answers requests for the files of the active project"""
+        log.info("AL projects: %s; active project: %s", self._al_project_folders, self._al_active_project_folder)
+
+    def _find_al_project_folders(self) -> list[str]:
+        """
+        Determines the AL projects to load: a workspace folder containing an app.json is an AL project itself;
+        for any other workspace folder, the AL projects are searched in its subfolders, as repositories commonly
+        contain several apps (e.g. an app and its test app) side by side.
+
+        :return: the absolute paths of the AL projects or, if there are none, the workspace folders
+        """
+        project_folders: list[str] = []
+        for workspace_folder in self._abs_workspace_folders_indexed:
+            for dir_path, dir_names, file_names in os.walk(workspace_folder):
+                if "app.json" in file_names:
+                    project_folders.append(dir_path)
+                    dir_names.clear()  # AL projects are not nested
+                else:
+                    dir_names[:] = sorted(d for d in dir_names if not d.startswith(".") and not self.is_ignored_dirname(d))
+        return project_folders or list(self._abs_workspace_folders_indexed)
+
+    def _count_al_files(self, project_folder: str) -> int:
+        count = 0
+        for _dir_path, dir_names, file_names in os.walk(project_folder):
+            dir_names[:] = [d for d in dir_names if not d.startswith(".") and not self.is_ignored_dirname(d)]
+            count += sum(1 for file_name in file_names if file_name.lower().endswith(".al"))
+        return count
+
+    def _select_active_project_folder(self) -> str:
+        """
+        Selects the AL project to activate initially: the one configured via the ``active_project`` setting or
+        else the one with the most AL files, preferring the first one in case of a tie.
+        """
+        active_project = self.custom_settings.get("active_project")
+        if active_project:
+            active_project_folder = Path(self.repository_root_path, active_project).resolve()
+            for project_folder in self._al_project_folders:
+                if Path(project_folder).resolve() == active_project_folder:
+                    return project_folder
+            log.warning(
+                "Configured active AL project %s is not among the AL projects %s; ignoring it", active_project, self._al_project_folders
+            )
+        if len(self._al_project_folders) == 1:
+            return self._al_project_folders[0]
+        return max(self._al_project_folders, key=self._count_al_files)
+
+    def _get_workspace_settings(self) -> dict:
+        """
+        :return: the settings of the active AL project
+        """
+        active_folder = self._al_active_project_folder
+        return {
+            "workspacePath": active_folder,
+            "alResourceConfigurationSettings": {
+                "assemblyProbingPaths": ["./.netpackages"],
+                "codeAnalyzers": [],
+                "enableCodeAnalysis": False,
+                "backgroundCodeAnalysis": "Project",
+                "packageCachePaths": ["./.alpackages"],
+                "ruleSetPath": None,
+                "enableCodeActions": True,
+                "incrementalBuild": False,
+                "outputAnalyzerStatistics": True,
+                "enableExternalRulesets": True,
+            },
+            "setActiveWorkspace": True,
+            "expectedProjectReferenceDefinitions": [],
+            "activeWorkspaceClosure": [active_folder],
+        }
 
     @staticmethod
     def _normalize_path(path: str) -> str:
@@ -558,8 +638,12 @@ class ALLanguageServer(SolidLanguageServer):
         log.info("Starting AL Language Server process")
         self.server.start()
 
-        # Send initialize request
+        # Send initialize request; like VS Code, pass each AL project as a workspace folder, since the AL server
+        # only loads projects whose manifest (app.json) is at the root of a workspace folder
         initialize_params = self._create_initialize_params()
+        initialize_params["workspaceFolders"] = [
+            {"uri": Path(folder).as_uri(), "name": Path(folder).name} for folder in self._al_project_folders
+        ]
 
         log.info("Sending initialize request from LSP client to AL LSP server and awaiting response")
 
@@ -605,40 +689,15 @@ class ALLanguageServer(SolidLanguageServer):
         # No sleep needed - server is already initialized
 
         # Send workspace configuration first
-        # This tells AL about assembly paths, package caches, and code analysis settings
-        try:
-            self.server.send_notification(
-                "workspace/didChangeConfiguration",
-                {
-                    "settings": {
-                        "workspacePath": self.repository_root_path,
-                        "alResourceConfigurationSettings": {
-                            "assemblyProbingPaths": ["./.netpackages"],
-                            "codeAnalyzers": [],
-                            "enableCodeAnalysis": False,
-                            "backgroundCodeAnalysis": "Project",
-                            "packageCachePaths": ["./.alpackages"],
-                            "ruleSetPath": None,
-                            "enableCodeActions": True,
-                            "incrementalBuild": False,
-                            "outputAnalyzerStatistics": True,
-                            "enableExternalRulesets": True,
-                        },
-                        "setActiveWorkspace": True,
-                        "expectedProjectReferenceDefinitions": [],
-                        "activeWorkspaceClosure": [self.repository_root_path],
-                    }
-                },
-            )
-            log.debug("Sent workspace configuration")
-        except Exception as e:
-            log.warning(f"Failed to send workspace config: {e}")
+        self._send_workspace_settings()
 
-        # Check if app.json exists and open it
+        # Open the app.json of each AL project
         # app.json is the AL project manifest file (similar to package.json for Node.js)
         # Opening it triggers AL to load the project and index all AL files
-        app_json_path = Path(self.repository_root_path) / "app.json"
-        if app_json_path.exists():
+        for project_folder in self._al_project_folders:
+            app_json_path = Path(project_folder) / "app.json"
+            if not app_json_path.exists():
+                continue
             try:
                 with open(app_json_path, encoding="utf-8") as f:
                     app_json_content = f.read()
@@ -656,16 +715,40 @@ class ALLanguageServer(SolidLanguageServer):
             except Exception as e:
                 log.warning(f"Failed to open app.json: {e}")
 
+        self._send_set_active_workspace_request()
+
+        # Check if project supports load status check (optional)
+        # Many AL server versions don't support this, so we use a short timeout
+        # and continue regardless of the result
+        self._wait_for_project_load(timeout=3)
+
+    def _send_workspace_settings(self) -> None:
+        """
+        Sends the settings of the active AL project.
+        This tells AL about assembly paths, package caches, and code analysis settings.
+        """
+        try:
+            self.server.send_notification("workspace/didChangeConfiguration", {"settings": self._get_workspace_settings()})
+            log.debug("Sent workspace configuration")
+        except Exception as e:
+            log.warning(f"Failed to send workspace config: {e}")
+
+    def _send_set_active_workspace_request(self) -> None:
         # Try to set active workspace (AL-specific custom LSP request)
         # This is optional and may not be supported by all AL server versions
-        workspace_uri = Path(self.repository_root_path).resolve().as_uri()
+        active_folder = self._al_active_project_folder
+        workspace_uri = Path(active_folder).resolve().as_uri()
         try:
             result = self.server.send_request(
                 "al/setActiveWorkspace",
                 {
-                    "currentWorkspaceFolderPath": {"uri": workspace_uri, "name": Path(self.repository_root_path).name, "index": 0},
+                    "currentWorkspaceFolderPath": {
+                        "uri": workspace_uri,
+                        "name": Path(active_folder).name,
+                        "index": self._al_project_folders.index(active_folder),
+                    },
                     "settings": {
-                        "workspacePath": self.repository_root_path,
+                        "workspacePath": active_folder,
                         "setActiveWorkspace": True,
                     },
                     "timeout": 2,  # Quick timeout since this is optional
@@ -676,10 +759,46 @@ class ALLanguageServer(SolidLanguageServer):
             # This is a custom AL request, not critical if it fails
             log.debug(f"Failed to set active workspace (non-critical): {e}")
 
-        # Check if project supports load status check (optional)
-        # Many AL server versions don't support this, so we use a short timeout
-        # and continue regardless of the result
+    def _get_al_project_folder(self, relative_file_path: str) -> str | None:
+        """
+        :return: the folder of the AL project containing the given file, or None if the file is not in an AL project
+        """
+        abs_file_path = Path(self.repository_root_path, relative_file_path).resolve()
+        for project_folder in self._al_project_folders:
+            if abs_file_path.is_relative_to(Path(project_folder).resolve()):
+                return project_folder
+        return None
+
+    def _activate_al_project_of_file(self, relative_file_path: str) -> None:
+        """
+        Activates the AL project containing the given file (as VS Code does for the file in the active editor),
+        since the AL Language Server only answers requests for files of the active project.
+        """
+        project_folder = self._get_al_project_folder(relative_file_path)
+        if project_folder is None or project_folder == self._al_active_project_folder:
+            return
+        log.info("Activating AL project %s for %s", project_folder, relative_file_path)
+        self._al_active_project_folder = project_folder
+        self._send_workspace_settings()
+        self._send_set_active_workspace_request()
         self._wait_for_project_load(timeout=3)
+
+    # not marked with @override, which does not support context managers
+    @contextmanager
+    def open_file(self, relative_file_path: str, open_in_ls: bool = True) -> Iterator[LSPFileBuffer]:
+        if open_in_ls and self.server_started and len(self._al_project_folders) > 1:
+            self._activate_al_project_of_file(relative_file_path)
+        with super().open_file(relative_file_path, open_in_ls=open_in_ls) as file_buffer:
+            yield file_buffer
+
+    @override
+    def _request_raw_document_symbols(
+        self, relative_file_path: str, file_data: LSPFileBuffer | None
+    ) -> list[SymbolInformation] | list[DocumentSymbol] | None:
+        # document symbols are requested for files that are not opened via open_file with open_in_ls=True
+        if len(self._al_project_folders) > 1:
+            self._activate_al_project_of_file(relative_file_path)
+        return super()._request_raw_document_symbols(relative_file_path, file_data)
 
     @override
     def is_ignored_dirname(self, dirname: str) -> bool:
@@ -1026,7 +1145,7 @@ class ALLanguageServer(SolidLanguageServer):
             return
 
         if workspace_uri is None:
-            workspace_uri = Path(self.repository_root_path).resolve().as_uri()
+            workspace_uri = Path(self._al_active_project_folder).resolve().as_uri()
 
         params = {"workspaceUri": workspace_uri}
 
